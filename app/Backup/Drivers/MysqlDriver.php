@@ -7,9 +7,11 @@ use App\Backup\BackupException;
 use App\Backup\ClusterConfig;
 
 /**
- * MySQL through the mysql / mysqldump clients. Laravel Cloud images ship the
- * MariaDB 10.11 builds of both; their dumps of a MySQL 8.4 server restore
- * exactly into MySQL once the MariaDB-only first line is dropped (see encrypt()).
+ * MySQL through the mysql / mysqldump clients. Laravel Cloud images have
+ * shipped both the MariaDB 10.11 builds and Ubuntu's MySQL 8.0 builds, so the
+ * dump adapts to whichever is installed (see dumpOptions()). A MariaDB dump of
+ * a MySQL 8.4 server restores exactly into MySQL once the MariaDB-only first
+ * line is dropped (see encrypt()).
  */
 final class MysqlDriver extends Driver
 {
@@ -20,6 +22,9 @@ final class MysqlDriver extends Driver
     private const COMPLETION_MARKER = '-- Dump completed';
 
     private string $defaultsFile;
+
+    /** Whether mysqldump is MySQL's own build rather than MariaDB's; null until asked. */
+    private ?bool $mysqlClient = null;
 
     public function __construct(ClusterConfig $cluster, string $workDir, int $timeoutSeconds)
     {
@@ -66,9 +71,33 @@ final class MysqlDriver extends Driver
             '--events',
             '--hex-blob',
             '--no-tablespaces',
+            ...$this->dumpOptions(),
             '--result-file='.$file,
             $database,
         ]);
+    }
+
+    /**
+     * Options only one client build understands.
+     *
+     * MySQL's mysqldump (8.0.32+) runs FLUSH TABLES and FLUSH TABLES WITH READ
+     * LOCK on a GTID-enabled server, as Laravel Cloud's are, to record the GTID
+     * position, even with --single-transaction. That needs RELOAD, which a
+     * read-only user lacks, and the global lock can stall every query behind a
+     * slow one. --set-gtid-purged=OFF skips both, and also keeps
+     * SET @@GLOBAL.GTID_PURGED out of the dump, which a restore into a server
+     * that already has GTIDs would reject. MariaDB's client has no such option.
+     *
+     * @return list<string>
+     */
+    private function dumpOptions(): array
+    {
+        if ($this->mysqlClient === null) {
+            $version = $this->run(['mysqldump', '--version']);
+            $this->mysqlClient = $version->successful() && ! str_contains($version->output(), 'MariaDB');
+        }
+
+        return $this->mysqlClient ? ['--set-gtid-purged=OFF'] : [];
     }
 
     public function verify(string $file): void

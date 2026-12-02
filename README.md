@@ -28,7 +28,9 @@ For each cluster in `BACKUP_CLUSTERS`, independently:
 2. **List its databases,** minus system databases and minus the cluster's
    `EXCLUDE` list (or only its `INCLUDE` list).
 3. **Dump each one.** MySQL uses `mysqldump --single-transaction` (no table
-   locks); PostgreSQL uses `pg_dump --format=custom`.
+   locks), plus `--set-gtid-purged=OFF` with MySQL's own client so it never
+   runs `FLUSH TABLES WITH READ LOCK` on a GTID server and a read-only user is
+   enough; PostgreSQL uses `pg_dump --format=custom`.
 4. **Verify the dump is complete** before anything is kept. A MySQL dump must
    end with mysqldump's completion line; a PostgreSQL dump must pass
    `pg_restore --list`. A truncated dump is a failure, never a backup.

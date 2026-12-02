@@ -20,6 +20,14 @@ function mysqlCluster(array $overrides = []): ClusterConfig
     ]);
 }
 
+/** Fakes every process, answering `mysqldump --version` with $version. */
+function fakeMysqldumpVersion(string $version): void
+{
+    Process::fake(fn (PendingProcess $process) => $process->command === ['mysqldump', '--version']
+        ? Process::result($version."\n")
+        : Process::result());
+}
+
 function tempDir(): string
 {
     $dir = sys_get_temp_dir().'/cloud-db-backup-driver-'.bin2hex(random_bytes(4));
@@ -82,6 +90,27 @@ it('dumps a consistent snapshot without table locks', function () {
         && end($process->command) === 'laratix_production');
 });
 
+it('turns off the GTID position with MySQL\'s mysqldump, so it never flushes or locks tables', function () {
+    fakeMysqldumpVersion('mysqldump  Ver 8.0.46-0ubuntu0.24.04.5 for Linux on aarch64 ((Ubuntu))');
+    $driver = new MysqlDriver(mysqlCluster(), tempDir(), 60);
+
+    $driver->dump('app', '/tmp/a.raw');
+    $driver->dump('other', '/tmp/b.raw');
+
+    Process::assertRanTimes(fn (PendingProcess $process) => $process->command === ['mysqldump', '--version'], 1);
+    Process::assertRanTimes(fn (PendingProcess $process) => $process->command[0] === 'mysqldump'
+        && in_array('--set-gtid-purged=OFF', $process->command, true), 2);
+});
+
+it('leaves --set-gtid-purged out for MariaDB\'s mysqldump, which does not know it', function () {
+    fakeMysqldumpVersion('mysqldump  Ver 10.19 Distrib 10.11.13-MariaDB, for debian-linux-gnu (aarch64)');
+
+    (new MysqlDriver(mysqlCluster(), tempDir(), 60))->dump('app', '/tmp/out.raw');
+
+    Process::assertRan(fn (PendingProcess $process) => end($process->command) === 'app'
+        && ! in_array('--set-gtid-purged=OFF', $process->command, true));
+});
+
 it('reports a failed dump with the client error', function () {
     Process::fake(['*' => Process::result(errorOutput: "mysqldump: Got error: 1045: Access denied\n", exitCode: 2)]);
 
@@ -93,7 +122,7 @@ it('always asks for utf8mb4, so 4-byte characters survive', function () {
 
     (new MysqlDriver(mysqlCluster(), tempDir(), 60))->dump('app', '/tmp/out.raw');
 
-    Process::assertRan(fn (PendingProcess $process) => $process->command[2] === '--default-character-set=utf8mb4');
+    Process::assertRan(fn (PendingProcess $process) => ($process->command[2] ?? null) === '--default-character-set=utf8mb4');
 });
 
 it('adds --ssl when the cluster asks for it, and verifies the certificate on "verify"', function () {

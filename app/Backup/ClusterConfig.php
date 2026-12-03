@@ -26,6 +26,7 @@ final readonly class ClusterConfig
         public array $exclude = [],
         public ?string $ssl = null,
         public string $maintenanceDatabase = 'postgres',
+        public bool $events = true,
     ) {}
 
     /**
@@ -48,6 +49,12 @@ final readonly class ClusterConfig
             }
         }
 
+        $events = filter_var($config['events'] ?? true, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+
+        if ($events === null) {
+            throw new InvalidArgumentException("{$prefix}EVENTS must be true or false.");
+        }
+
         return new self(
             name: $name,
             driver: $driver,
@@ -59,6 +66,7 @@ final readonly class ClusterConfig
             exclude: array_values($config['exclude'] ?? []),
             ssl: filled($config['ssl'] ?? null) ? (string) $config['ssl'] : null,
             maintenanceDatabase: (string) ($config['maintenance_database'] ?? 'postgres'),
+            events: $events,
         );
     }
 

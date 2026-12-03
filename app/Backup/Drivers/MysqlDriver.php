@@ -84,7 +84,8 @@ final class MysqlDriver extends Driver
             '--quick',
             '--routines',
             '--triggers',
-            '--events',
+            // SHOW EVENTS needs the EVENT privilege; a read-only user turns it off.
+            ...($this->cluster->events ? ['--events'] : []),
             '--hex-blob',
             '--no-tablespaces',
             ...$this->dumpOptions(),

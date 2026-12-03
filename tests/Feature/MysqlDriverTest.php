@@ -149,6 +149,21 @@ it('leaves --set-gtid-purged out for MariaDB\'s mysqldump, which does not know i
         && ! in_array('--set-gtid-purged=OFF', $process->command, true));
 });
 
+it('dumps events by default and leaves them out when the cluster turns them off', function () {
+    Process::fake();
+
+    (new MysqlDriver(mysqlCluster(), tempDir(), 60))->dump('with_events', '/tmp/a.raw');
+    (new MysqlDriver(mysqlCluster(['name' => 'readonly', 'events' => false]), tempDir(), 60))->dump('without_events', '/tmp/b.raw');
+
+    Process::assertRan(fn (PendingProcess $process) => isDump($process)
+        && end($process->command) === 'with_events'
+        && in_array('--events', $process->command, true));
+    Process::assertRan(fn (PendingProcess $process) => isDump($process)
+        && end($process->command) === 'without_events'
+        && ! in_array('--events', $process->command, true)
+        && in_array('--triggers', $process->command, true));
+});
+
 it('reports a failed dump with the client error', function () {
     Process::fake(['*' => Process::result(errorOutput: "mysqldump: Got error: 1045: Access denied\n", exitCode: 2)]);
 

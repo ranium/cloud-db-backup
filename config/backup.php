@@ -31,6 +31,9 @@ foreach ($list(env('BACKUP_CLUSTERS')) as $name) {
         'exclude' => $list(env($prefix.'EXCLUDE')),
         // MySQL: "true" adds --ssl. PostgreSQL: any libpq sslmode (Neon needs "require").
         'ssl' => env($prefix.'SSL'),
+        // MySQL only: dump scheduled events. Needs the EVENT privilege, which
+        // Laravel Cloud's read-only database users do not have.
+        'events' => env($prefix.'EVENTS', true),
         // PostgreSQL only: the database psql connects to for listing the others.
         'maintenance_database' => env($prefix.'MAINTENANCE_DATABASE', 'postgres'),
         'env_prefix' => $prefix,

@@ -11,7 +11,7 @@ use App\Backup\ClusterConfig;
  * shipped both the MariaDB 10.11 builds and Ubuntu's MySQL 8.0 builds, so the
  * dump adapts to whichever is installed (see dumpOptions()). A MariaDB dump of
  * a MySQL 8.4 server restores exactly into MySQL once the MariaDB-only first
- * line is dropped (see encrypt()).
+ * line is dropped (see dump()).
  */
 final class MysqlDriver extends Driver
 {
@@ -20,6 +20,13 @@ final class MysqlDriver extends Driver
 
     /** What mysqldump writes as its very last line on success. */
     private const COMPLETION_MARKER = '-- Dump completed';
+
+    /**
+     * The MariaDB client opens every dump with a "/*M!999999\- enable the
+     * sandbox mode" comment line, which some MySQL clients refuse to restore.
+     * It is only ever the first line, so sed drops it there and nowhere else.
+     */
+    private const SANDBOX_LINE_FILTER = '1{/enable the sandbox mode/d;}';
 
     private string $defaultsFile;
 
@@ -59,9 +66,18 @@ final class MysqlDriver extends Driver
         return array_values(array_diff(self::lines($result->output()), self::SYSTEM_DATABASES));
     }
 
+    /**
+     * Streams the dump through gzip, so only compressed SQL ever reaches the
+     * disk. A plain dump of a few GB filled the small ephemeral disk of a
+     * Laravel Cloud instance and crashed it. The MariaDB client's sandbox line
+     * is dropped on the way (see SANDBOX_LINE_FILTER).
+     */
     public function dump(string $database, string $file): void
     {
         $this->runOrFail("mysqldump of {$database}", [
+            'bash', '-o', 'pipefail', '-c',
+            'out="$1"; shift; "$@" | sed "'.self::SANDBOX_LINE_FILTER.'" | gzip -6 > "$out"',
+            'dump', $file,
             ...$this->client('mysqldump'),
             // A consistent snapshot without locking tables (InnoDB).
             '--single-transaction',
@@ -72,7 +88,6 @@ final class MysqlDriver extends Driver
             '--hex-blob',
             '--no-tablespaces',
             ...$this->dumpOptions(),
-            '--result-file='.$file,
             $database,
         ]);
     }
@@ -100,6 +115,11 @@ final class MysqlDriver extends Driver
         return $this->mysqlClient ? ['--set-gtid-purged=OFF'] : [];
     }
 
+    /**
+     * Decompresses on the fly and checks the end of the stream, so the plain
+     * dump is never written out. gzip itself fails on a file cut short, e.g.
+     * by a full disk.
+     */
     public function verify(string $file): void
     {
         $size = @filesize($file);
@@ -108,26 +128,20 @@ final class MysqlDriver extends Driver
             throw new BackupException('The dump is empty.');
         }
 
-        $handle = fopen($file, 'rb');
-        fseek($handle, max(0, $size - 512));
-        $tail = (string) stream_get_contents($handle);
-        fclose($handle);
+        $result = $this->run(['bash', '-o', 'pipefail', '-c', 'gzip -dc "$1" | tail -c 512', 'verify', $file]);
 
-        if (! str_contains($tail, self::COMPLETION_MARKER)) {
+        if (! $result->successful()) {
+            throw new BackupException('The compressed dump is corrupt: '.self::firstLines($result->errorOutput()));
+        }
+
+        if (! str_contains($result->output(), self::COMPLETION_MARKER)) {
             throw new BackupException('The dump has no "'.self::COMPLETION_MARKER.'" line, so it is incomplete.');
         }
     }
 
     public function encrypt(string $file, string $encryptedFile, Age $age): void
     {
-        // The MariaDB client opens every dump with "/*M!999999\- enable the
-        // sandbox mode */", which some MySQL clients refuse to restore. It is
-        // only ever the first line, so drop it there and nowhere else.
-        $this->runOrFail('Compressing and encrypting the dump', [
-            'bash', '-o', 'pipefail', '-c',
-            'sed "1{/enable the sandbox mode/d;}" "$1" | gzip -6 | "$2" "${@:4}" -o "$3"',
-            'encrypt', $file, $age->binary(), $encryptedFile, ...$age->recipientArguments(),
-        ]);
+        $this->runOrFail('Encrypting the dump', [$age->binary(), ...$age->recipientArguments(), '-o', $encryptedFile, $file]);
     }
 
     public function extension(): string

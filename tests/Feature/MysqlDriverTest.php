@@ -28,6 +28,43 @@ function fakeMysqldumpVersion(string $version): void
         : Process::result());
 }
 
+/** Whether a faked process is the dump pipeline. */
+function isDump(PendingProcess $process): bool
+{
+    return $process->command[0] === 'bash' && ($process->command[5] ?? null) === 'dump';
+}
+
+/**
+ * Puts a stand-in mysqldump first on PATH: it prints $body, then exits with
+ * $exitCode. Returns a closure that restores PATH.
+ */
+function fakeMysqldumpOnPath(string $dir, string $body, int $exitCode = 0): Closure
+{
+    mkdir($bin = $dir.'/bin');
+    file_put_contents($bin.'/mysqldump', "#!/bin/sh\nif [ \"\$1\" = --version ]; then echo 'mysqldump  Ver 8.0.46'; exit 0; fi\nprintf '%s' ".escapeshellarg($body)."\nexit {$exitCode}\n");
+    chmod($bin.'/mysqldump', 0755);
+
+    // Symfony's Process reads $_ENV and $_SERVER as well as getenv().
+    $saved = [getenv('PATH'), $_ENV['PATH'] ?? null, $_SERVER['PATH'] ?? null];
+    $path = $bin.':'.$saved[0];
+    putenv("PATH={$path}");
+    $_ENV['PATH'] = $_SERVER['PATH'] = $path;
+
+    return function () use ($saved) {
+        putenv('PATH='.$saved[0]);
+        [, $_ENV['PATH'], $_SERVER['PATH']] = $saved;
+    };
+}
+
+/** A stand-in for age: honours "-o <file>" and copies its input file there. */
+function fakeAge(string $dir): string
+{
+    file_put_contents($age = $dir.'/age', "#!/bin/sh\nwhile [ \$# -gt 1 ]; do case \"\$1\" in -o) out=\"\$2\"; shift;; esac; shift; done\ncp \"\$1\" \"\$out\"\n");
+    chmod($age, 0755);
+
+    return $age;
+}
+
 function tempDir(): string
 {
     $dir = sys_get_temp_dir().'/cloud-db-backup-driver-'.bin2hex(random_bytes(4));
@@ -83,10 +120,11 @@ it('dumps a consistent snapshot without table locks', function () {
 
     (new MysqlDriver(mysqlCluster(), tempDir(), 60))->dump('laratix_production', '/tmp/out.raw');
 
-    Process::assertRan(fn (PendingProcess $process) => $process->command[0] === 'mysqldump'
+    Process::assertRan(fn (PendingProcess $process) => isDump($process)
+        && $process->command[6] === '/tmp/out.raw'
+        && $process->command[7] === 'mysqldump'
         && in_array('--single-transaction', $process->command, true)
         && in_array('--routines', $process->command, true)
-        && in_array('--result-file=/tmp/out.raw', $process->command, true)
         && end($process->command) === 'laratix_production');
 });
 
@@ -98,7 +136,7 @@ it('turns off the GTID position with MySQL\'s mysqldump, so it never flushes or 
     $driver->dump('other', '/tmp/b.raw');
 
     Process::assertRanTimes(fn (PendingProcess $process) => $process->command === ['mysqldump', '--version'], 1);
-    Process::assertRanTimes(fn (PendingProcess $process) => $process->command[0] === 'mysqldump'
+    Process::assertRanTimes(fn (PendingProcess $process) => isDump($process)
         && in_array('--set-gtid-purged=OFF', $process->command, true), 2);
 });
 
@@ -122,7 +160,8 @@ it('always asks for utf8mb4, so 4-byte characters survive', function () {
 
     (new MysqlDriver(mysqlCluster(), tempDir(), 60))->dump('app', '/tmp/out.raw');
 
-    Process::assertRan(fn (PendingProcess $process) => ($process->command[2] ?? null) === '--default-character-set=utf8mb4');
+    Process::assertRan(fn (PendingProcess $process) => isDump($process)
+        && $process->command[9] === '--default-character-set=utf8mb4');
 });
 
 it('adds --ssl when the cluster asks for it, and verifies the certificate on "verify"', function () {
@@ -136,27 +175,25 @@ it('adds --ssl when the cluster asks for it, and verifies the certificate on "ve
     Process::assertRan(fn (PendingProcess $process) => in_array('--ssl-verify-server-cert', $process->command, true));
 });
 
-it('accepts a complete dump and rejects a truncated or empty one', function () {
+it('accepts a complete compressed dump and rejects a truncated, corrupt or empty one', function () {
     $driver = new MysqlDriver(mysqlCluster(), $dir = tempDir(), 60);
 
-    file_put_contents($complete = $dir.'/complete.sql', "CREATE TABLE t (id int);\n\n-- Dump completed on 2026-11-10 10:09:32\n");
-    file_put_contents($truncated = $dir.'/truncated.sql', "CREATE TABLE t (id int);\nINSERT INTO t VALUES (1),(2");
-    touch($empty = $dir.'/empty.sql');
+    file_put_contents($complete = $dir.'/complete.gz', gzencode("CREATE TABLE t (id int);\n\n-- Dump completed on 2026-11-10 10:09:32\n"));
+    file_put_contents($truncated = $dir.'/truncated.gz', gzencode("CREATE TABLE t (id int);\nINSERT INTO t VALUES (1),(2"));
+    $full = gzencode(str_repeat("INSERT INTO t VALUES (1);\n", 5000)."-- Dump completed on 2026-11-10 10:09:32\n");
+    file_put_contents($corrupt = $dir.'/corrupt.gz', substr($full, 0, intdiv(strlen($full), 2)));
+    touch($empty = $dir.'/empty.gz');
 
     $driver->verify($complete);
 
     expect(fn () => $driver->verify($truncated))->toThrow(BackupException::class, 'incomplete')
+        ->and(fn () => $driver->verify($corrupt))->toThrow(BackupException::class, 'corrupt')
         ->and(fn () => $driver->verify($empty))->toThrow(BackupException::class, 'empty');
 });
 
-it('strips the MariaDB sandbox line, compresses, and hands the dump to age', function () {
+it('streams the dump through gzip, drops the MariaDB sandbox line, and encrypts it', function () {
     $dir = tempDir();
-
-    // A stand-in for age: honours "-o <file>" and copies stdin there.
-    file_put_contents($fakeAge = $dir.'/age', "#!/bin/sh\nwhile [ \$# -gt 0 ]; do case \"\$1\" in -o) out=\"\$2\"; shift;; esac; shift; done\ncat > \"\$out\"\n");
-    chmod($fakeAge, 0755);
-
-    file_put_contents($dump = $dir.'/dump.sql', implode("\n", [
+    $restorePath = fakeMysqldumpOnPath($dir, implode("\n", [
         '/*M!999999\- enable the sandbox mode */ ',
         '-- MariaDB dump 10.19',
         'INSERT INTO notes VALUES (\'enable the sandbox mode\');',
@@ -164,12 +201,30 @@ it('strips the MariaDB sandbox line, compresses, and hands the dump to age', fun
         '',
     ]));
 
-    (new MysqlDriver(mysqlCluster(), $dir, 60))->encrypt($dump, $out = $dir.'/dump.sql.gz.age', new Age($fakeAge, ['age1a', 'age1b']));
+    try {
+        $driver = new MysqlDriver(mysqlCluster(), $dir, 60);
+        $driver->dump('app', $compressed = $dir.'/app.raw');
+        $driver->verify($compressed);
+        $driver->encrypt($compressed, $out = $dir.'/app.sql.gz.age', new Age(fakeAge($dir), ['age1a', 'age1b']));
+    } finally {
+        $restorePath();
+    }
 
-    expect(gzdecode((string) file_get_contents($out)))->toBe(implode("\n", [
+    expect(gzdecode((string) file_get_contents($compressed)))->toBe(implode("\n", [
         '-- MariaDB dump 10.19',
         'INSERT INTO notes VALUES (\'enable the sandbox mode\');',
         '-- Dump completed on 2026-11-10 10:09:32',
         '',
-    ]));
+    ]))->and(file_get_contents($out))->toBe(file_get_contents($compressed));
 });
+
+it('fails the dump when mysqldump fails, even though gzip succeeds', function () {
+    $dir = tempDir();
+    $restorePath = fakeMysqldumpOnPath($dir, "CREATE TABLE t (id int);\n", exitCode: 2);
+
+    try {
+        (new MysqlDriver(mysqlCluster(), $dir, 60))->dump('app', $dir.'/app.raw');
+    } finally {
+        $restorePath();
+    }
+})->throws(BackupException::class, 'mysqldump of app failed (exit 2): no error output');

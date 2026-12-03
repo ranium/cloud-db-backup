@@ -34,7 +34,10 @@ For each cluster in `BACKUP_CLUSTERS`, independently:
 4. **Verify the dump is complete** before anything is kept. A MySQL dump must
    end with mysqldump's completion line; a PostgreSQL dump must pass
    `pg_restore --list`. A truncated dump is a failure, never a backup.
-5. **Compress and encrypt** to your age public key(s), then **upload**.
+5. **Compress and encrypt** to your age public key(s), then **upload**. A
+   MySQL dump is gzipped as it streams out of mysqldump, so the uncompressed
+   SQL never touches the instance's small ephemeral disk; at most the
+   compressed dump and its encrypted copy are on disk at once.
 
 One failing database never stops the rest of its cluster, and one failing
 cluster never stops the others. Every run writes a JSON manifest and, if
@@ -43,7 +46,7 @@ configured, pings healthchecks.io with the outcome.
 Passwords are passed to the database clients through private (0600) files
 that are deleted after use, never on a command line. If the process is told to
 stop mid-run (Laravel Cloud sends SIGTERM before replacing an instance), it
-removes its plain dump and credential files first; anything a hard kill leaves
+removes its unencrypted dump and credential files first; anything a hard kill leaves
 behind is swept by the next run once it is a day old.
 
 Results go to the app's log (Laravel Cloud: **Monitoring → Logs**, application

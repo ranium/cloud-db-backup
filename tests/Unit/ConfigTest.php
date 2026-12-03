@@ -57,3 +57,20 @@ it('defaults the port from the driver', function () {
 it('rejects an unknown driver by its env var name', function () {
     ClusterConfig::fromConfig('a', ['driver' => 'mongo', 'host' => 'h', 'username' => 'u', 'password' => 'p', 'env_prefix' => 'BACKUP_CLUSTER_A_']);
 })->throws(InvalidArgumentException::class, 'BACKUP_CLUSTER_A_DRIVER must be one of: mysql, pgsql, got "mongo".');
+
+it('dumps MySQL events unless the cluster turns them off', function () {
+    $config = backupConfigWith([
+        'BACKUP_CLUSTERS' => 'main,readonly',
+        'BACKUP_CLUSTER_MAIN_HOST' => 'h',
+        'BACKUP_CLUSTER_READONLY_HOST' => 'h',
+        'BACKUP_CLUSTER_READONLY_EVENTS' => 'false',
+    ]);
+    $base = ['username' => 'u', 'password' => 'p'];
+
+    expect(ClusterConfig::fromConfig('main', [...$config['clusters']['main'], ...$base])->events)->toBeTrue()
+        ->and(ClusterConfig::fromConfig('readonly', [...$config['clusters']['readonly'], ...$base])->events)->toBeFalse();
+});
+
+it('rejects an EVENTS value that is not a boolean', function () {
+    ClusterConfig::fromConfig('a', ['host' => 'h', 'username' => 'u', 'events' => 'sometimes', 'env_prefix' => 'BACKUP_CLUSTER_A_']);
+})->throws(InvalidArgumentException::class, 'BACKUP_CLUSTER_A_EVENTS must be true or false.');

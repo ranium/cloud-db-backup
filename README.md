@@ -264,6 +264,7 @@ php artisan backup:databases --cluster=ranium-mysql-1
 | `BACKUP_CLUSTER_<NAME>_INCLUDE` | — | Only these databases. |
 | `BACKUP_CLUSTER_<NAME>_EXCLUDE` | — | Skip these databases. |
 | `BACKUP_CLUSTER_<NAME>_SSL` | — | MySQL: `true` encrypts, `verify` also checks the server certificate. PostgreSQL: a libpq `sslmode`; `verify-full` checks the certificate against the system CA store. Use a verifying mode for any cluster reached over the internet. |
+| `BACKUP_CLUSTER_<NAME>_EVENTS` | `true` | MySQL: dump scheduled events. Needs the `EVENT` privilege; set `false` for a read-only user (Laravel Cloud's read-only users lack it, and Laravel apps rarely use MySQL events). |
 | `BACKUP_CLUSTER_<NAME>_MAINTENANCE_DATABASE` | `postgres` | PostgreSQL: database used to list the others. |
 | `BACKUP_S3_BUCKET` / `_REGION` / `_KEY` / `_SECRET` | — | |
 | `BACKUP_S3_PREFIX` | `db` | |
